@@ -21,8 +21,8 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
-use super::Berth;
 use super::canvas::{Canvas, Medium};
+use super::{Berth, wheel_notches};
 use crate::animation::Animated;
 use crate::config::Launching;
 use crate::dock::actions::{Action, Gesture, effects};
@@ -38,7 +38,6 @@ use crate::windows::{AppId, Windows};
 const SWELL: Duration = Duration::from_millis(140);
 const SLIDE: Duration = Duration::from_millis(220);
 const KEYBOARD_PATIENCE: Duration = Duration::from_millis(150);
-const NOTCH: f64 = 15.0;
 const EDGE: f32 = 2.0;
 
 struct Face {
@@ -604,13 +603,7 @@ impl Berth {
                 }
             }
             PointerEventKind::Axis { vertical, .. } => {
-                dock.scrolled += if vertical.value120 != 0 {
-                    vertical.value120 as f64 / 120.0 * NOTCH
-                } else {
-                    vertical.absolute
-                };
-                let notches = (dock.scrolled / NOTCH).trunc();
-                dock.scrolled -= notches * NOTCH;
+                let notches = wheel_notches(&mut dock.scrolled, &vertical);
                 let gesture = if notches > 0.0 {
                     Gesture::ScrollDown
                 } else {

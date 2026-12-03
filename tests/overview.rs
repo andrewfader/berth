@@ -175,3 +175,103 @@ fn control_and_a_number_go_straight_to_that_window() {
         !shows_in(&desktop, places(3, 0).windows[2], RED)
     });
 }
+
+fn green_alone_on_the_second_workspace() -> Desktop {
+    let mut desktop = Desktop::with_dock(&format!("[dock]\n{PINNED}"));
+    desktop.open("red", "red window", "ff0000", "500x300");
+    desktop.open("blue", "blue window", "0000ff", "500x300");
+    desktop.open("green", "green window", "00ff00", "500x300");
+    desktop.press(Key::Super);
+    desktop.press(Key::Shift);
+    desktop.tap(Key::Two);
+    desktop.release(Key::Shift);
+    desktop.tap(Key::One);
+    desktop.release(Key::Super);
+    eventually("a window of the first workspace has focus again", || {
+        desktop.focused().is_some_and(|title| title != "green window")
+    });
+    desktop
+}
+
+fn shows_the_first_workspace(desktop: &Desktop) -> bool {
+    let cells = places(2, 0).windows;
+    let shot = desktop.screenshot();
+    let (first, second) = (picture_in(cells[0]), picture_in(cells[1]));
+    let red_and_blue =
+        |a: [u8; 3], b: [u8; 3]| shot.shows(a, first.0, first.1) && shot.shows(b, second.0, second.1);
+    (red_and_blue(RED, BLUE) || red_and_blue(BLUE, RED)) && shot.count(GREEN) < 3000
+}
+
+fn shows_the_second_workspace(desktop: &Desktop) -> bool {
+    shows_in(desktop, places(1, 0).windows[0], GREEN)
+        && desktop.screenshot().count(RED) < 3000
+        && desktop.screenshot().count(BLUE) < 3000
+}
+
+fn scroll_over_the_backdrop(desktop: &mut Desktop, notches: i32) {
+    desktop.pointer(20.0, 600.0);
+    std::thread::sleep(Duration::from_millis(120));
+    desktop.scroll(notches);
+}
+
+#[test]
+fn the_overview_shows_only_the_windows_of_the_workspace_in_view() {
+    let mut desktop = green_alone_on_the_second_workspace();
+
+    desktop.tap(Key::Super);
+
+    eventually(
+        "the red and blue windows are laid out without the green one",
+        || shows_the_first_workspace(&desktop),
+    );
+}
+
+#[test]
+fn scrolling_in_the_overview_goes_round_the_workspaces_that_have_windows() {
+    let mut desktop = green_alone_on_the_second_workspace();
+    desktop.tap(Key::Super);
+    eventually("the overview opens on the first workspace", || {
+        shows_the_first_workspace(&desktop)
+    });
+
+    scroll_over_the_backdrop(&mut desktop, 1);
+    eventually("scrolling down brought up the green window's workspace", || {
+        shows_the_second_workspace(&desktop)
+    });
+
+    scroll_over_the_backdrop(&mut desktop, 1);
+    eventually(
+        "past the last workspace with windows it came round to the first",
+        || shows_the_first_workspace(&desktop),
+    );
+
+    scroll_over_the_backdrop(&mut desktop, -1);
+    eventually("scrolling up went back round to the second", || {
+        shows_the_second_workspace(&desktop)
+    });
+
+    desktop.tap(Key::Escape);
+    eventually("the desktop behind moved to the second workspace too", || {
+        let shot = desktop.screenshot();
+        shot.count(GREEN) > 50_000 && shot.count(RED) < 3000 && shot.count(BLUE) < 3000
+    });
+}
+
+#[test]
+fn a_search_in_the_overview_finds_windows_on_other_workspaces() {
+    let mut desktop = green_alone_on_the_second_workspace();
+    desktop.tap(Key::Super);
+    eventually("the overview opens on the first workspace", || {
+        shows_the_first_workspace(&desktop)
+    });
+
+    desktop.type_text("gre");
+    eventually("the green window is found", || {
+        shows_in(&desktop, places(1, 1).windows[0], GREEN)
+    });
+
+    desktop.tap(Key::Enter);
+    eventually("the green window has focus", || {
+        desktop.focused().as_deref() == Some("green window")
+    });
+}

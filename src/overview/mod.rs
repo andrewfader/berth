@@ -2,6 +2,8 @@ pub mod corner;
 pub mod layout;
 pub mod paint;
 
+use std::collections::BTreeSet;
+
 use crate::windows::{AppId, WindowId};
 
 pub const MOST_APPS: usize = 8;
@@ -12,20 +14,71 @@ pub enum Pick {
     App(AppId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whereabouts {
+    Everywhere,
+    Workspace(usize),
+    Elsewhere,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub window: WindowId,
+    pub words: String,
+    pub whereabouts: Whereabouts,
+}
+
 pub struct Overview {
-    windows: Vec<(WindowId, String)>,
+    windows: Vec<Placed>,
     apps: Vec<(AppId, String)>,
+    workspace: Option<usize>,
     query: String,
     selected: usize,
 }
 
 impl Overview {
-    pub fn open(windows: Vec<(WindowId, String)>, apps: Vec<(AppId, String)>) -> Self {
+    pub fn open(windows: Vec<Placed>, apps: Vec<(AppId, String)>, workspace: Option<usize>) -> Self {
         Self {
             windows,
             apps,
+            workspace,
             query: String::new(),
             selected: 0,
+        }
+    }
+
+    pub fn workspace(&self) -> Option<usize> {
+        self.workspace
+    }
+
+    pub fn scroll(&mut self, by: isize) -> Option<usize> {
+        let current = self.workspace?;
+        let occupied: Vec<usize> = self
+            .windows
+            .iter()
+            .filter_map(|placed| match placed.whereabouts {
+                Whereabouts::Workspace(workspace) => Some(workspace),
+                _ => None,
+            })
+            .chain([current])
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let at = occupied.iter().position(|workspace| *workspace == current)? as isize;
+        let next = occupied[(at + by).rem_euclid(occupied.len() as isize) as usize];
+        if next == current {
+            return None;
+        }
+        self.workspace = Some(next);
+        self.selected = 0;
+        Some(next)
+    }
+
+    fn in_view(&self, placed: &Placed) -> bool {
+        match (placed.whereabouts, self.workspace) {
+            (_, None) | (Whereabouts::Everywhere, _) => true,
+            (Whereabouts::Workspace(workspace), Some(shown)) => workspace == shown,
+            (Whereabouts::Elsewhere, Some(_)) => false,
         }
     }
 
@@ -48,8 +101,11 @@ impl Overview {
         let wanted = self.query.to_lowercase();
         self.windows
             .iter()
-            .filter(|(_, text)| text.to_lowercase().contains(&wanted))
-            .map(|(id, _)| *id)
+            .filter(|placed| match wanted.is_empty() {
+                true => self.in_view(placed),
+                false => placed.words.to_lowercase().contains(&wanted),
+            })
+            .map(|placed| placed.window)
             .collect()
     }
 
@@ -104,7 +160,7 @@ impl Overview {
     }
 
     pub fn forget(&mut self, window: WindowId) {
-        self.windows.retain(|(id, _)| *id != window);
+        self.windows.retain(|placed| placed.window != window);
         self.selected = self.selected.min(self.picks().len().saturating_sub(1));
     }
 }
@@ -113,12 +169,20 @@ impl Overview {
 mod tests {
     use super::*;
 
+    fn placed(window: u32, words: &str, whereabouts: Whereabouts) -> Placed {
+        Placed {
+            window: WindowId(window),
+            words: words.to_owned(),
+            whereabouts,
+        }
+    }
+
     fn overview() -> Overview {
         Overview::open(
             vec![
-                (WindowId(1), "Inbox — Mail".to_owned()),
-                (WindowId(2), "notes.txt — Editor".to_owned()),
-                (WindowId(3), "Terminal".to_owned()),
+                placed(1, "Inbox — Mail", Whereabouts::Everywhere),
+                placed(2, "notes.txt — Editor", Whereabouts::Everywhere),
+                placed(3, "Terminal", Whereabouts::Everywhere),
             ],
             vec![
                 (AppId::new("calculator"), "Calculator".to_owned()),
@@ -126,7 +190,102 @@ mod tests {
                 (AppId::new("mail"), "Mail".to_owned()),
                 (AppId::new("terminal"), "Terminal".to_owned()),
             ],
+            None,
         )
+    }
+
+    fn over_four_workspaces() -> Overview {
+        Overview::open(
+            vec![
+                placed(1, "Mail", Whereabouts::Workspace(0)),
+                placed(2, "Editor", Whereabouts::Workspace(2)),
+                placed(3, "Clock", Whereabouts::Everywhere),
+                placed(4, "Terminal", Whereabouts::Workspace(0)),
+                placed(5, "Music", Whereabouts::Elsewhere),
+                placed(6, "Notes", Whereabouts::Workspace(3)),
+            ],
+            Vec::new(),
+            Some(0),
+        )
+    }
+
+    #[test]
+    fn it_opens_on_the_windows_of_the_current_workspace_and_those_shown_on_every_one() {
+        let overview = over_four_workspaces();
+
+        assert_eq!(overview.windows(), [WindowId(1), WindowId(3), WindowId(4)]);
+    }
+
+    #[test]
+    fn scrolling_moves_on_to_the_next_workspace_that_has_windows() {
+        let mut overview = over_four_workspaces();
+
+        assert_eq!(overview.scroll(1), Some(2));
+        assert_eq!(overview.windows(), [WindowId(2), WindowId(3)]);
+        assert_eq!(overview.scroll(1), Some(3));
+        assert_eq!(overview.windows(), [WindowId(3), WindowId(6)]);
+    }
+
+    #[test]
+    fn scrolling_past_the_last_workspace_with_windows_wraps_around_to_the_first() {
+        let mut overview = over_four_workspaces();
+
+        assert_eq!(overview.scroll(-1), Some(3));
+        assert_eq!(overview.scroll(1), Some(0));
+        assert_eq!(overview.scroll(3), None);
+        assert_eq!(overview.workspace(), Some(0));
+    }
+
+    #[test]
+    fn an_empty_workspace_it_opened_on_drops_out_of_the_round_once_left() {
+        let mut overview = Overview::open(
+            vec![placed(1, "Mail", Whereabouts::Workspace(0))],
+            Vec::new(),
+            Some(1),
+        );
+
+        assert_eq!(overview.windows(), []);
+        assert_eq!(overview.scroll(1), Some(0));
+        assert_eq!(overview.scroll(1), None);
+    }
+
+    #[test]
+    fn with_only_one_workspace_in_use_scrolling_goes_nowhere() {
+        let mut overview = Overview::open(
+            vec![placed(1, "Mail", Whereabouts::Workspace(0))],
+            Vec::new(),
+            Some(0),
+        );
+
+        assert_eq!(overview.scroll(1), None);
+        assert_eq!(overview.scroll(-1), None);
+    }
+
+    #[test]
+    fn without_workspaces_every_window_is_shown_and_scrolling_goes_nowhere() {
+        let mut overview = overview();
+
+        assert_eq!(overview.scroll(1), None);
+        assert_eq!(overview.windows().len(), 3);
+    }
+
+    #[test]
+    fn scrolling_selects_the_first_window_of_the_workspace_it_arrives_at() {
+        let mut overview = over_four_workspaces();
+        overview.select(2);
+
+        overview.scroll(1);
+
+        assert_eq!(overview.selected(), Some(Pick::Window(WindowId(2))));
+    }
+
+    #[test]
+    fn a_search_looks_through_every_workspace() {
+        let mut overview = over_four_workspaces();
+
+        overview.typed("o");
+
+        assert_eq!(overview.windows(), [WindowId(2), WindowId(3), WindowId(6)]);
     }
 
     #[test]
@@ -176,6 +335,7 @@ mod tests {
                 (AppId::new("a"), "Solitaire".to_owned()),
                 (AppId::new("b"), "Terminal".to_owned()),
             ],
+            None,
         );
 
         overview.typed("t");
@@ -188,7 +348,7 @@ mod tests {
         let many = (0..30)
             .map(|number| (AppId::new(format!("app{number}")), format!("App {number}")))
             .collect();
-        let mut overview = Overview::open(Vec::new(), many);
+        let mut overview = Overview::open(Vec::new(), many, None);
 
         overview.typed("app");
 

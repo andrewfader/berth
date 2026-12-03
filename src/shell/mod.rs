@@ -26,7 +26,9 @@ use cosmic_client_toolkit::sctk::registry::{ProvidesRegistryState, RegistryState
 use cosmic_client_toolkit::sctk::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
 };
-use cosmic_client_toolkit::sctk::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use cosmic_client_toolkit::sctk::seat::pointer::{
+    AxisScroll, PointerEvent, PointerEventKind, PointerHandler,
+};
 use cosmic_client_toolkit::sctk::seat::{Capability, SeatHandler, SeatState};
 use cosmic_client_toolkit::sctk::shell::wlr_layer::{
     LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
@@ -237,6 +239,19 @@ pub fn run(config: Config) -> anyhow::Result<()> {
     }
     fs::remove_file(socket)?;
     Ok(())
+}
+
+const NOTCH: f64 = 15.0;
+
+fn wheel_notches(scrolled: &mut f64, vertical: &AxisScroll) -> f64 {
+    *scrolled += if vertical.value120 != 0 {
+        vertical.value120 as f64 / 120.0 * NOTCH
+    } else {
+        vertical.absolute
+    };
+    let notches = (*scrolled / NOTCH).trunc();
+    *scrolled -= notches * NOTCH;
+    notches
 }
 
 fn pinned_apps(config: &Config, catalog: &Catalog) -> Pins {

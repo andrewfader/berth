@@ -1,7 +1,8 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use cosmic_client_toolkit::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State as ToplevelState;
 use cosmic_client_toolkit::sctk::compositor::Region;
 use cosmic_client_toolkit::sctk::seat::keyboard::{KeyEvent, Keysym};
 use cosmic_client_toolkit::sctk::seat::pointer::{PointerEvent, PointerEventKind};
@@ -10,13 +11,16 @@ use cosmic_client_toolkit::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivit
 use tiny_skia::Pixmap;
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
+    ExtWorkspaceHandleV1, State as WorkspaceVisibility,
+};
 
-use super::Berth;
 use super::canvas::{Canvas, Medium};
+use super::{Berth, wheel_notches};
 use crate::dock::actions::Effect;
 use crate::overview::layout::{Places, arrange};
 use crate::overview::paint::{Card, Launcher, Scene, paint};
-use crate::overview::{Overview, Pick};
+use crate::overview::{Overview, Pick, Placed, Whereabouts};
 use crate::switcher::thumbnail::worth_capturing;
 use crate::windows::{AppId, WindowId};
 
@@ -30,6 +34,8 @@ pub struct OverviewView {
     model: Overview,
     layer: LayerSurface,
     hot_corner: bool,
+    workspaces: Vec<ExtWorkspaceHandleV1>,
+    scrolled: f64,
     canvas: Canvas,
     blur: Option<ExtBackgroundEffectSurfaceV1>,
     screen: (u32, u32),
@@ -105,22 +111,29 @@ impl Berth {
         self.switcher = None;
         self.close_menu();
 
+        let workspaces = self.workspaces_in_view(output.as_ref());
+        let current = workspaces.iter().position(|workspace| {
+            self.workspaces
+                .workspace_info(workspace)
+                .is_some_and(|known| known.state.contains(WorkspaceVisibility::Active))
+        });
         let mut titles = HashMap::new();
-        let windows: Vec<(WindowId, String)> = self
+        let windows: Vec<Placed> = self
             .windows
             .most_recent_first()
             .iter()
             .map(|window| {
                 titles.insert(window.id, window.title.clone());
-                (
-                    window.id,
-                    format!("{} {}", window.title, self.catalog.name(&window.app)),
-                )
+                Placed {
+                    window: window.id,
+                    words: format!("{} {}", window.title, self.catalog.name(&window.app)),
+                    whereabouts: self.whereabouts(window.id, &workspaces),
+                }
             })
             .collect();
         let apps = self.catalog.launchable();
         let names = apps.iter().cloned().collect();
-        let everything: Vec<WindowId> = windows.iter().map(|(id, _)| *id).collect();
+        let everything: Vec<WindowId> = windows.iter().map(|placed| placed.window).collect();
         self.thumbnails.request(worth_capturing(
             &everything,
             0,
@@ -148,11 +161,13 @@ impl Berth {
             .map(|manager| manager.get_background_effect(&surface, &self.qh, ()));
 
         self.overview = Some(OverviewView {
-            model: Overview::open(windows, apps),
+            model: Overview::open(windows, apps, current.filter(|_| workspaces.len() > 1)),
             layer,
             hot_corner: output
                 .as_ref()
                 .is_some_and(|output| self.hot_monitors(None).contains(output)),
+            workspaces,
+            scrolled: 0.0,
             canvas: Canvas::on(surface, &self.extras, &self.qh),
             blur,
             screen: (0, 0),
@@ -315,6 +330,21 @@ impl Berth {
                 let chosen = pointed.and_then(|index| view.model.picks().into_iter().nth(index));
                 self.leave_overview(chosen);
             }
+            PointerEventKind::Axis { vertical, .. } => {
+                let notches = wheel_notches(&mut view.scrolled, &vertical);
+                if notches != 0.0
+                    && let Some(arrived) = view.model.scroll(notches as isize)
+                {
+                    view.canvas.invalidate();
+                    if let (Some(workspace), Ok(manager)) = (
+                        view.workspaces.get(arrived),
+                        self.workspaces.workspace_manager().get(),
+                    ) {
+                        workspace.activate();
+                        manager.commit();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -349,6 +379,61 @@ impl Berth {
                 }
             }
         }
+    }
+
+    fn workspaces_in_view(&self, output: Option<&WlOutput>) -> Vec<ExtWorkspaceHandleV1> {
+        let in_use: HashSet<ExtWorkspaceHandleV1> = self
+            .windows
+            .active()
+            .and_then(|window| self.handle_of(window.id))
+            .and_then(|handle| self.toplevels.info(handle))
+            .map(|info| info.workspace.clone())
+            .unwrap_or_default();
+        let groups = || self.workspaces.workspace_groups();
+        let shown = |workspace: &ExtWorkspaceHandleV1| {
+            self.workspaces
+                .workspace_info(workspace)
+                .is_some_and(|known| known.state.contains(WorkspaceVisibility::Active))
+        };
+        let Some(group) = groups()
+            .find(|group| output.is_some_and(|output| group.outputs.contains(output)))
+            .or_else(|| {
+                groups().find(|group| {
+                    in_use
+                        .iter()
+                        .any(|workspace| group.workspaces.contains(workspace))
+                })
+            })
+            .or_else(|| groups().find(|group| group.workspaces.iter().any(shown)))
+        else {
+            return Vec::new();
+        };
+        let mut known: Vec<_> = group
+            .workspaces
+            .iter()
+            .filter_map(|workspace| self.workspaces.workspace_info(workspace))
+            .collect();
+        known.sort_by(|a, b| (&a.coordinates, &a.name).cmp(&(&b.coordinates, &b.name)));
+        known
+            .into_iter()
+            .map(|workspace| workspace.handle.clone())
+            .collect()
+    }
+
+    fn whereabouts(&self, window: WindowId, workspaces: &[ExtWorkspaceHandleV1]) -> Whereabouts {
+        let Some(info) = self
+            .handle_of(window)
+            .and_then(|handle| self.toplevels.info(handle))
+        else {
+            return Whereabouts::Everywhere;
+        };
+        if info.workspace.is_empty() || info.state.contains(&ToplevelState::Sticky) {
+            return Whereabouts::Everywhere;
+        }
+        info.workspace
+            .iter()
+            .find_map(|workspace| workspaces.iter().position(|known| known == workspace))
+            .map_or(Whereabouts::Elsewhere, Whereabouts::Workspace)
     }
 
     fn leave_overview(&mut self, chosen: Option<Pick>) {

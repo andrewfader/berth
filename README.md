@@ -10,8 +10,9 @@ Wayland client: no compositor patch, no fork of COSMIC.
   and returns when the pointer touches the bottom edge. What each click and
   scroll does is yours to decide, and a right-click opens a menu.
 - **Overview**: tap the Super key or push the pointer into the top-left
-  corner to spread every window out, type to narrow them down or to find an
-  app, then click or press Enter.
+  corner to spread out the windows of the workspace you are on, scroll to go
+  round the other workspaces, type to search every window or find an app, then
+  click or press Enter.
 - **Switcher**: hold Alt and tap Tab for a row of live window thumbnails over a
   dimmed, blurred desktop. Release Alt to switch.
 
@@ -178,6 +179,11 @@ the corner before poking it again. A corner that leads onto another monitor is
 not hot, because the pointer slides past it instead of stopping there; with
 monitors side by side, only the outer ones have a hot corner. It is above
 fullscreen windows too.
+
+The overview shows the windows of the workspace in view. Scrolling moves the
+desktop to the next or previous workspace that has windows, wrapping round at
+the ends, and the overview follows it. Typing searches the windows of every
+workspace.
 
 In the overview, Ctrl with a number goes straight to the window carrying that
 number, the arrow keys and Tab move, Enter goes to the selected window
